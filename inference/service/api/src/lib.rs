@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -422,27 +422,35 @@ pub fn app(state: AppState, serving: magnitude_serving::Serving) -> Router {
         ))
 }
 
-async fn authorize(State(capability): State<Arc<str>>, request: Request, next: Next) -> Response {
+/// Whether `supplied` bears `capability`: the same bytes as its `Bearer` credential, compared
+/// without stopping at the first difference.
+fn bears_capability(capability: &str, supplied: Option<&str>) -> bool {
     let expected = format!("Bearer {capability}");
-    let supplied = request
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    let matches = supplied.len() == expected.len()
+    let supplied = supplied.unwrap_or_default();
+    supplied.len() == expected.len()
         && supplied
             .bytes()
             .zip(expected.bytes())
             .fold(0_u8, |difference, (left, right)| {
                 difference | (left ^ right)
             })
-            == 0;
-    if matches {
+            == 0
+}
+
+async fn authorize(State(capability): State<Arc<str>>, request: Request, next: Next) -> Response {
+    let supplied = request
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    if bears_capability(&capability, supplied) {
         next.run(request).await
     } else {
         (
             StatusCode::UNAUTHORIZED,
-            [(axum::http::header::WWW_AUTHENTICATE, "Bearer realm=\"magnitude\"")],
+            [(
+                axum::http::header::WWW_AUTHENTICATE,
+                "Bearer realm=\"magnitude\"",
+            )],
         )
             .into_response()
     }
@@ -667,10 +675,32 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// What `/health` answers a caller that does not bear the owner capability: that the service
+/// answers, and nothing that fingerprints its build or instance.
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LivenessResponse {
+    status: &'static str,
+}
+
+/// Liveness is public; the fields that fingerprint the build and the instance are only for a
+/// caller bearing the owner capability.
 #[utoipa::path(get, path = "/health", operation_id = "health", tag = "system", responses(
-    (status = 200, description = "ICN is running", body = HealthResponse)
+    (status = 200, description = "ICN is running. A caller bearing the owner capability learns its build and instance identity; any other caller gets `{\"status\":\"ok\"}`.", body = HealthResponse)
 ))]
-async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+async fn health(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let identified = match state.authorization.as_deref() {
+        Some(capability) => bears_capability(
+            capability,
+            headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok()),
+        ),
+        None => true,
+    };
+    if !identified {
+        return Json(LivenessResponse { status: "ok" }).into_response();
+    }
     Json(HealthResponse {
         status: "ok",
         ready: true,
@@ -679,6 +709,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         instance_id: state.identity.instance_id,
         native_build: state.identity.native_build,
     })
+    .into_response()
 }
 
 #[utoipa::path(post, path = "/api/v1/instances", operation_id = "ensureModelInstance", tag = "models",
@@ -3044,6 +3075,70 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(protocol.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `/health` stays reachable without the capability, but the fields that fingerprint the build
+    /// and the instance are only for a caller that bears it.
+    #[tokio::test]
+    async fn health_identifies_the_build_only_to_a_caller_bearing_the_capability() {
+        let service = test_app(
+            AppState::new()
+                .with_identity(ServerIdentity {
+                    instance_id: "instance-under-test".to_owned(),
+                    api_version: 7,
+                    native_build: "engine-under-test".to_owned(),
+                })
+                .with_authorization("private-capability"),
+        );
+        let body = |response: Response| async move {
+            serde_json::from_slice::<Value>(
+                &response.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap()
+        };
+
+        let anonymous = service
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::OK);
+        assert_eq!(body(anonymous).await, json!({ "status": "ok" }));
+
+        let wrong = service
+            .clone()
+            .oneshot(
+                Request::get("/health")
+                    .header("authorization", "Bearer not-the-capability")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::OK);
+        assert_eq!(body(wrong).await, json!({ "status": "ok" }));
+
+        let identified = service
+            .oneshot(
+                Request::get("/health")
+                    .header("authorization", "Bearer private-capability")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(identified.status(), StatusCode::OK);
+        assert_eq!(
+            body(identified).await,
+            json!({
+                "status": "ok",
+                "ready": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "apiVersion": 7,
+                "instanceId": "instance-under-test",
+                "nativeBuild": "engine-under-test",
+            })
+        );
     }
 
     use magnitude_service_contracts::models::{
