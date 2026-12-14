@@ -202,6 +202,23 @@ pub(crate) fn end_at_once(code: i32) -> ! {
     magnitude_service_utils::process::end(code)
 }
 
+/// Enters a worker mutex even when a panic in another thread poisoned it.
+///
+/// Poison is not an invariant violation here: the state under these locks is
+/// usable whatever owner left it, and a recoverable panic must not take the
+/// model down for every agent. The guard is handed back as the panicking
+/// owner left it.
+pub(crate) trait LockIgnoringPoison<T> {
+    fn lock_ignoring_poison(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> LockIgnoringPoison<T> for Mutex<T> {
+    fn lock_ignoring_poison(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// A Prepare: search the tuning units of `manifest`'s model the kernel cache
 /// has no record for, on the device its load selects, and report the
 /// outcome. Each record is published as it stands, so a Prepare that is
@@ -216,7 +233,7 @@ fn prepare_only(
     let hello = WorkerMessage::Hello {
         build: EngineBuild::current(),
     };
-    if let Err(error) = outbound.lock().unwrap().send(hello) {
+    if let Err(error) = outbound.lock_ignoring_poison().send(hello) {
         return WorkerExit::TransportFailed(error.to_string());
     }
     let progress_outbound = outbound.clone();
@@ -239,8 +256,7 @@ fn prepare_only(
                 &package,
                 Rc::new(move |progress| {
                     let _ = progress_outbound
-                        .lock()
-                        .unwrap()
+                        .lock_ignoring_poison()
                         .send(WorkerMessage::LoadProgress { progress });
                 }),
             )
@@ -254,7 +270,7 @@ fn prepare_only(
             WorkerExit::LoadFailed(error),
         ),
     };
-    let sent = outbound.lock().unwrap().send(message);
+    let sent = outbound.lock_ignoring_poison().send(message);
     match sent {
         Ok(()) => exit,
         Err(error) => WorkerExit::TransportFailed(error.to_string()),
@@ -272,7 +288,7 @@ fn serve(
     let hello = WorkerMessage::Hello {
         build: EngineBuild::current(),
     };
-    if let Err(error) = outbound.lock().unwrap().send(hello) {
+    if let Err(error) = outbound.lock_ignoring_poison().send(hello) {
         return WorkerExit::TransportFailed(error.to_string()).into();
     }
     let signal = Arc::new(Signal::default());
@@ -281,7 +297,7 @@ fn serve(
     match load(manifest, unprepared, &outbound, shared_tokenizer) {
         Ok(LoadAttempt::Loaded(attempt)) => {
             let (loaded, ready) = *attempt;
-            if let Err(error) = outbound.lock().unwrap().send(WorkerMessage::Ready { ready }) {
+            if let Err(error) = outbound.lock_ignoring_poison().send(WorkerMessage::Ready { ready }) {
                 return WorkerExit::TransportFailed(error.to_string()).into();
             }
             let (exit, loaded) = Session::new(outbound, signal, loaded).run();
@@ -289,7 +305,7 @@ fn serve(
         }
         // Nothing of the model was placed, and everything the attempt
         // opened was dropped before this answer.
-        Ok(LoadAttempt::Unprepared) => match outbound.lock().unwrap().send(WorkerMessage::Unprepared)
+        Ok(LoadAttempt::Unprepared) => match outbound.lock_ignoring_poison().send(WorkerMessage::Unprepared)
         {
             Ok(()) => WorkerExit::Unprepared,
             Err(transport) => WorkerExit::TransportFailed(transport.to_string()),
@@ -299,7 +315,7 @@ fn serve(
             let failed = WorkerMessage::LoadFailed {
                 error: error.clone(),
             };
-            match outbound.lock().unwrap().send(failed) {
+            match outbound.lock_ignoring_poison().send(failed) {
                 Ok(()) => WorkerExit::LoadFailed(error),
                 Err(transport) => WorkerExit::TransportFailed(transport.to_string()),
             }
@@ -621,8 +637,7 @@ fn load(
         let progress_cb = Rc::new(move |progress| {
             // A host that is gone is noticed by the session reader.
             let _ = progress_outbound
-                .lock()
-                .unwrap()
+                .lock_ignoring_poison()
                 .send(WorkerMessage::LoadProgress { progress });
         });
         let built = match match selected_single {

@@ -1,6 +1,7 @@
 //! The worker's thread-confined execution owner over the family-neutral
 //! scheduler. Only the closed scheduler command vocabulary reaches it.
 
+use super::LockIgnoringPoison;
 use crate::error::UnloadCause;
 use crate::execution::{LoadPricing, load_measures};
 use crate::census::AllocationCensus;
@@ -59,7 +60,7 @@ pub(crate) struct CensusWatch {
 
 impl CensusWatch {
     fn publish(&self, counted: AllocationCensus) {
-        let prev = std::mem::replace(&mut *self.state.lock().unwrap(), WatchState::Ready(counted));
+        let prev = std::mem::replace(&mut *self.state.lock_ignoring_poison(), WatchState::Ready(counted));
         if let WatchState::Waiting(waker) = prev {
             waker.wake();
         }
@@ -68,7 +69,7 @@ impl CensusWatch {
     /// The census counted since the last take; otherwise `waker` is woken
     /// once one is.
     pub(crate) fn take(&self, waker: &Waker) -> Option<AllocationCensus> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock_ignoring_poison();
         match std::mem::replace(&mut *state, WatchState::Empty) {
             WatchState::Ready(counted) => Some(counted),
             WatchState::Empty | WatchState::Waiting(_) => {
@@ -6925,5 +6926,18 @@ mod tests {
             classify_sharded_request_error("deferred prefill priming".into()),
             RequestError::Input("deferred prefill priming".into()),
         );
+    }
+
+    /// A panic that poisons the census lock is recoverable: the next take
+    /// returns the state instead of panicking in turn.
+    #[test]
+    fn a_poisoned_census_watch_still_takes() {
+        let watch = CensusWatch::default();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = watch.state.lock().unwrap();
+            panic!("a reader panicked while holding the census lock");
+        }));
+        assert!(poisoned.is_err());
+        assert!(watch.take(std::task::Waker::noop()).is_none());
     }
 }

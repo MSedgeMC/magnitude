@@ -12,7 +12,7 @@ use super::protocol::{
     RequestState, RoomClaimId, StoreHeadroom, WorkerMessage,
 };
 use super::transport::{MessageReceiver, MessageSender, TransportError};
-use super::WorkerExit;
+use super::{LockIgnoringPoison, WorkerExit};
 use crate::census::AllocationCensus;
 use crate::error::{RequestError, UnloadCause};
 use magnitude_executor::RequestId;
@@ -54,19 +54,19 @@ struct SignalState {
 
 impl Signal {
     fn push(&self, inbound: Inbound) {
-        self.state.lock().unwrap().inbox.push_back(inbound);
+        self.state.lock_ignoring_poison().inbox.push_back(inbound);
         self.changed.notify_one();
     }
 
     fn notify(&self) {
-        self.state.lock().unwrap().woken = true;
+        self.state.lock_ignoring_poison().woken = true;
         self.changed.notify_one();
     }
 
     fn wait(&self) -> VecDeque<Inbound> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock_ignoring_poison();
         while state.inbox.is_empty() && !state.woken {
-            state = self.changed.wait(state).unwrap();
+            state = self.changed.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
         state.woken = false;
         std::mem::take(&mut state.inbox)
@@ -236,7 +236,7 @@ impl Session {
     }
 
     fn send(&self, message: WorkerMessage) -> Result<(), TransportError> {
-        self.outbound.lock().unwrap().send(message)
+        self.outbound.lock_ignoring_poison().send(message)
     }
 
     /// Serve the connection until shutdown, host loss or unload; then the
@@ -653,7 +653,7 @@ impl Session {
             }
         });
         if !retired.is_empty() {
-            let mut outbound = self.outbound.lock().unwrap();
+            let mut outbound = self.outbound.lock_ignoring_poison();
             for id in retired {
                 outbound.send(WorkerMessage::Retired { request_id: id })?;
             }
@@ -813,7 +813,7 @@ impl Session {
             self.retire_stream(id);
         }
         if !messages.is_empty() {
-            let mut outbound = self.outbound.lock().unwrap();
+            let mut outbound = self.outbound.lock_ignoring_poison();
             for message in messages {
                 outbound.send(message)?;
             }
@@ -1109,5 +1109,22 @@ mod tests {
             assert_eq!(answers[..2], [(RoomClaimId(1), made.clone()), (RoomClaimId(3), made)], "{answers:?}");
             assert!(matches!(&answers[2..], [(RoomClaimId(4), Err(RequestError::ModelUnloaded { .. }))]), "{answers:?}");
         }
+    }
+
+    /// A panic that poisons a worker lock is recoverable: the session keeps
+    /// delivering and waking instead of taking the model down with it.
+    #[test]
+    fn a_poisoned_signal_still_delivers_and_wakes() {
+        let signal = Signal::default();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = signal.state.lock().unwrap();
+            panic!("a reader panicked while holding the signal lock");
+        }));
+        assert!(poisoned.is_err());
+        signal.push(Inbound::Disconnected(None));
+        signal.notify();
+        let inbox = signal.wait();
+        assert_eq!(inbox.len(), 1);
+        assert!(matches!(inbox.front(), Some(Inbound::Disconnected(None))));
     }
 }

@@ -10,6 +10,7 @@ use super::protocol::{
     LoadProgress, MemoryObservation, RequestProgress, RoomClaimId, WorkerMessage,
 };
 use super::transport::{HostTransport, MessageReceiver, MessageSender};
+use super::LockIgnoringPoison;
 use crate::census::AllocationCensus;
 use crate::error::{LoadError, RequestError, UnloadCause};
 use crate::execution::LoadAttempt;
@@ -232,7 +233,7 @@ struct WatcherGuard<'a> {
 impl Drop for WatcherGuard<'_> {
     fn drop(&mut self) {
         if self.slot.is_some() {
-            self.state.lock().unwrap().watchers.remove(&mut self.slot);
+            self.state.lock_ignoring_poison().watchers.remove(&mut self.slot);
         }
     }
 }
@@ -245,7 +246,7 @@ struct ReplyGuard<'a, T> {
 impl<T> Drop for ReplyGuard<'_, T> {
     fn drop(&mut self) {
         if self.slot.is_some() {
-            self.reply.lock().unwrap().wakers.remove(&mut self.slot);
+            self.reply.lock_ignoring_poison().wakers.remove(&mut self.slot);
         }
     }
 }
@@ -373,10 +374,10 @@ impl State {
             slot.close(error.clone());
         }
         if let Some(reply) = self.observation.take() {
-            reply.lock().unwrap().fulfill(Err(error.clone()));
+            reply.lock_ignoring_poison().fulfill(Err(error.clone()));
         }
         if let Some((_, reply)) = self.room.take() {
-            reply.lock().unwrap().fulfill(Err(error.clone()));
+            reply.lock_ignoring_poison().fulfill(Err(error.clone()));
         }
         self.leases.clear();
         self.phase = ConnectionPhase::Closed { error, unloaded };
@@ -409,14 +410,14 @@ impl State {
         }) {
             self.room = None;
         }
-        reply.lock().unwrap().fulfill_if_pending(Err(error));
+        reply.lock_ignoring_poison().fulfill_if_pending(Err(error));
     }
 
     /// Withdraw the pending measurement room claim: it is answered as
     /// released.
     fn release_room(&mut self) {
         if let Some((_, reply)) = self.room.take() {
-            reply.lock().unwrap().fulfill(Ok(RoomAnswer::Released));
+            reply.lock_ignoring_poison().fulfill(Ok(RoomAnswer::Released));
         }
     }
 
@@ -470,7 +471,7 @@ impl State {
                     .observation
                     .take()
                     .ok_or("observation reply without a query")?;
-                reply.lock().unwrap().fulfill(observation);
+                reply.lock_ignoring_poison().fulfill(observation);
             }
             WorkerMessage::Census { census } => {
                 self.census = Some(census);
@@ -482,7 +483,7 @@ impl State {
                 // its answer answers no later claim.
                 if self.room.as_ref().is_some_and(|(pending, _)| *pending == claim) {
                     let (_, reply) = self.room.take().expect("the pending claim");
-                    reply.lock().unwrap().fulfill(room);
+                    reply.lock_ignoring_poison().fulfill(room);
                 }
             }
             WorkerMessage::Unloaded { cause } => {
@@ -538,7 +539,7 @@ impl Connection {
     }
 
     fn send(&self, message: HostMessage) -> Result<(), RequestError> {
-        let mut sender = self.sender.lock().unwrap();
+        let mut sender = self.sender.lock_ignoring_poison();
         Self::send_locked(&mut **sender, message)
     }
 
@@ -551,14 +552,14 @@ impl Connection {
         prepare: impl FnOnce(&mut State) -> Result<(T, Option<HostMessage>), RequestError>,
         on_error: impl FnOnce(&mut State, &T, &RequestError),
     ) -> Result<T, RequestError> {
-        let mut sender = self.sender.lock().unwrap();
+        let mut sender = self.sender.lock_ignoring_poison();
         let (value, message) = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock_ignoring_poison();
             prepare(&mut state)?
         };
         if let Some(message) = message {
             if let Err(error) = Self::send_locked(&mut **sender, message) {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock_ignoring_poison();
                 on_error(&mut state, &value, &error);
                 return Err(error);
             }
@@ -620,7 +621,7 @@ pub fn connect_worker(
     seismic::threads::spawn("magnitude-host-reader", move || loop {
         let failure = match receiver.receive() {
             Ok(Some(message)) => {
-                let mut state = reading.lock().unwrap();
+                let mut state = reading.lock_ignoring_poison();
                 match state.deliver(message) {
                     Ok(()) if state.phase.is_open() => continue,
                     Ok(()) => return,
@@ -630,7 +631,7 @@ pub fn connect_worker(
             Ok(None) => "the worker ended".to_owned(),
             Err(error) => error.to_string(),
         };
-        let mut state = reading.lock().unwrap();
+        let mut state = reading.lock_ignoring_poison();
         let lost = state.lost(failure);
         state.close(lost);
         return;
@@ -738,12 +739,12 @@ impl EngineClient {
     /// Whether the worker itself answered that its model is unloaded: its process
     /// is ending by its own choice, unlike a connection that merely closed.
     pub fn unloaded(&self) -> bool {
-        self.connection.state.lock().unwrap().phase.is_unloaded()
+        self.connection.state.lock_ignoring_poison().phase.is_unloaded()
     }
 
     /// `Ok` while the worker serves; otherwise why it stopped.
     pub fn check(&self) -> Result<(), RequestError> {
-        self.connection.state.lock().unwrap().phase.check_open()
+        self.connection.state.lock_ignoring_poison().phase.check_open()
     }
 
     /// Why the worker stopped, once it has: the connection's end, awaited
@@ -754,7 +755,7 @@ impl EngineClient {
             slot: None,
         };
         poll_fn(|context| {
-            let mut state = self.connection.state.lock().unwrap();
+            let mut state = self.connection.state.lock_ignoring_poison();
             if let Some(error) = state.phase.closed_error().cloned() {
                 state.watchers.remove(&mut guard.slot);
                 Poll::Ready(error)
@@ -775,7 +776,7 @@ impl EngineClient {
             slot: None,
         };
         poll_fn(|context| {
-            let mut state = self.connection.state.lock().unwrap();
+            let mut state = self.connection.state.lock_ignoring_poison();
             if state.censuses > seen {
                 state.watchers.remove(&mut guard.slot);
                 let census = state.census.clone().expect("a pushed census is kept");
@@ -835,7 +836,7 @@ impl EngineClient {
             finished: false,
         };
         let admission = poll_fn(|cx| {
-            let mut state = self.connection.state.lock().unwrap();
+            let mut state = self.connection.state.lock_ignoring_poison();
             let slot = state.requests.get_mut(&id).expect("live request slot");
             match &slot.lifecycle {
                 RequestLifecycle::PendingAdmission => {
@@ -851,7 +852,7 @@ impl EngineClient {
             Ok(()) => Ok(handle),
             Err(error) => {
                 handle.finished = true;
-                self.connection.state.lock().unwrap().requests.remove(&id);
+                self.connection.state.lock_ignoring_poison().requests.remove(&id);
                 Err(error)
             }
         }
@@ -959,7 +960,7 @@ impl EngineClient {
                 {
                     *slot = None;
                 }
-                reply.lock().unwrap().fulfill_if_pending(Err(error.clone()));
+                reply.lock_ignoring_poison().fulfill_if_pending(Err(error.clone()));
             },
         )
     }
@@ -970,7 +971,7 @@ impl EngineClient {
             slot: None,
         };
         poll_fn(|cx| {
-            let mut reply = reply.lock().unwrap();
+            let mut reply = reply.lock_ignoring_poison();
             if let Some(value) = reply.value.clone() {
                 reply.wakers.remove(&mut guard.slot);
                 Poll::Ready(value)
@@ -1008,7 +1009,7 @@ impl EngineRequest {
         }
         let id = self.id;
         let event = poll_fn(|cx| {
-            let mut state = self.connection.state.lock().unwrap();
+            let mut state = self.connection.state.lock_ignoring_poison();
             let slot = state.requests.get_mut(&id).expect("live request slot");
             match &mut slot.lifecycle {
                 RequestLifecycle::Open(events) => match events.pop_front() {
@@ -1031,7 +1032,7 @@ impl EngineRequest {
         .await;
         if event.is_terminal() {
             self.finished = true;
-            self.connection.state.lock().unwrap().requests.remove(&id);
+            self.connection.state.lock_ignoring_poison().requests.remove(&id);
         } else {
             // A lost worker already terminated the stream above.
             let _ = self.connection.send_with_state(
@@ -1090,7 +1091,7 @@ impl EngineRequest {
             return None;
         }
         poll_fn(|cx| {
-            let mut state = self.connection.state.lock().unwrap();
+            let mut state = self.connection.state.lock_ignoring_poison();
             let slot = state.requests.get_mut(&id).expect("live request slot");
             match slot.status.take() {
                 Some(progress) => Poll::Ready(progress),
